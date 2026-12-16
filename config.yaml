@@ -1,0 +1,55 @@
+# Central configuration for models, voices, VAD, and paths.
+# API keys and secrets live in .env (and env vars override these values).
+
+app:
+  business_name: Sahana Clinic
+  prompt_file: prompts/booking.md
+  slots_file: data/slots.json
+  bookings_file: data/bookings.csv
+  logs_dir: logs
+  sample_rate: null          # null = auto (16000/24000 WebRTC, 8000 phone), or set 8000
+
+stt:
+  provider: sarvam           # local | groq | sarvam
+  language: en               # en | hi | auto
+  sarvam_model: saaras:v4
+  sarvam_keyterms:
+    - Sahana Clinic
+    - appointment
+    - book
+    - cancel
+    - reschedule
+    - morning
+    - afternoon
+    - evening
+  groq_model: whisper-large-v3
+  groq_temperature: 0.0
+  groq_min_rms: 120.0
+  whisper_model: base        # tiny | base | small | medium | large-v3-turbo
+  whisper_compute_type: int8 # int8 on CPU, default/float16 on GPU
+
+llm:
+  provider: groq             # ollama | groq | gemini
+  model: openai/gpt-oss-20b
+  temperature: 0.2
+  groq_reasoning_effort: low
+  groq_fallback_models:
+    - openai/gpt-oss-20b
+    - openai/gpt-oss-120b
+    - qwen/qwen3.8-27b
+  ollama_base_url: http://127.0.0.1:11434/v1
+  ollama_model: qwen2.5:7b
+  gemini_model: null
+
+tts:
+  provider: kokoro           # kokoro | sarvam
+  language: en               # en | hi
+  kokoro_voice: af_heart
+  sarvam_model: bulbul:v3
+  sarvam_voice: shubh
+
+vad:
+  confidence: 0.75
+  start_secs: 0.2
+  stop_secs: 0.45
+  min_volume: 0.65

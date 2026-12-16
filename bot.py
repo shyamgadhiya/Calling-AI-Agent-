@@ -1,0 +1,817 @@
+"""Pipecat voice agent for appointment booking (Stage 1 WebRTC, Stage 2 Phone, Stage 3 Hardened)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import statistics
+import urllib.error
+import urllib.request
+import uuid
+from dataclasses import dataclass, field
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import yaml
+from dotenv import load_dotenv
+from loguru import logger
+
+from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
+from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
+from pipecat.audio.turn.smart_turn.local_smart_turn_v3 import LocalSmartTurnAnalyzerV3
+from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.audio.vad.vad_analyzer import VADParams
+from pipecat.frames.frames import ErrorFrame, LLMRunFrame, TTSSpeakFrame
+from pipecat.observers.error_observer import ErrorEvent, ErrorObserver
+from pipecat.observers.service_metrics_observer import (
+    ServiceLatencyRecord,
+    ServiceMetricsObserver,
+    ServiceUsageRecord,
+)
+from pipecat.observers.user_bot_latency_observer import LatencyBreakdown, UserBotLatencyObserver
+from pipecat.pipeline.llm_switcher import LLMSwitcher
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.runner import WorkerRunner
+from pipecat.pipeline.service_switcher import ServiceSwitcherStrategyFailover
+from pipecat.pipeline.worker import PipelineParams, PipelineWorker
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import (
+    AssistantTurnStoppedMessage,
+    LLMContextAggregatorPair,
+    LLMUserAggregatorParams,
+    UserTurnStoppedMessage,
+)
+from pipecat.processors.frame_processor import FrameProcessor
+from pipecat.runner.types import RunnerArguments, WebSocketRunnerArguments
+from pipecat.runner.utils import create_transport
+from pipecat.services.llm_service import FunctionCallParams
+from pipecat.transcriptions.language import Language
+from pipecat.transports.base_transport import TransportParams
+from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
+from pipecat.turns.user_stop import TurnAnalyzerUserTurnStopStrategy
+from pipecat.turns.user_turn_strategies import UserTurnStrategies
+from pipecat.utils.errors import ErrorCategory
+
+from tools.booking import book_appointment, check_slots
+
+load_dotenv(override=True)
+
+PROMPT_PATH = Path("prompts/booking.md")
+
+
+def load_config(config_path: str | Path | None = None) -> dict[str, Any]:
+    """Load YAML configuration from config.yaml (or CONFIG_FILE env override)."""
+    path = Path(config_path or os.getenv("CONFIG_FILE", "config.yaml"))
+    if not path.exists():
+        return {}
+    return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+
+
+def _setting(env_name: str, section: str, key: str, default: Any = None) -> Any:
+    """Return non-empty env override first, else config.yaml value, else default."""
+    raw_env = os.getenv(env_name)
+    if raw_env is not None and raw_env.strip() != "":
+        return raw_env.strip()
+    val = load_config().get(section, {}).get(key)
+    return default if val is None else val
+
+
+def _require_env(name: str, provider: str) -> str:
+    value = os.getenv(name, "").strip()
+    if not value:
+        raise ValueError(f"{name} is required when using provider '{provider}'.")
+    return value
+
+
+def _optional_language(env_name: str, section: str = "stt", key: str = "language", default: str = "") -> Language | None:
+    raw = str(_setting(env_name, section, key, default) or "").strip().lower()
+    if not raw or raw == "auto":
+        return None
+    return Language(raw)
+
+
+def _resolve_whisper_compute_type() -> str:
+    explicit = str(_setting("WHISPER_COMPUTE_TYPE", "stt", "whisper_compute_type", "")).strip()
+    if explicit:
+        return explicit
+    try:
+        import ctranslate2
+
+        if ctranslate2.get_cuda_device_count() == 0:
+            return "int8"
+    except Exception:
+        pass
+    return "default"
+
+
+def _ollama_base_url() -> str:
+    return str(_setting("OLLAMA_BASE_URL", "llm", "ollama_base_url", "http://127.0.0.1:11434/v1")).strip()
+
+
+def check_ollama_ready(base_url: str | None = None, model: str | None = None) -> tuple[bool, str]:
+    """Check whether Ollama is reachable and has the configured model pulled."""
+    url = (base_url or _ollama_base_url()).rstrip("/")
+    tags_url = (url[:-3] if url.endswith("/v1") else url) + "/api/tags"
+    target_model = model or _resolve_ollama_model()
+    try:
+        with urllib.request.urlopen(tags_url, timeout=0.5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        return (
+            False,
+            f"Ollama is unreachable at {tags_url} ({exc}). Start Ollama ('ollama serve') "
+            "or set LLM_PROVIDER=groq / gemini in .env.",
+        )
+
+    models = {m.get("name", "") for m in data.get("models", [])}
+    if target_model not in models and f"{target_model}:latest" not in models:
+        return (
+            False,
+            f"Ollama is running at {tags_url}, but model '{target_model}' is not installed. "
+            f"Run: ollama pull {target_model}",
+        )
+    return True, f"Ollama ready ({target_model})"
+
+
+def check_groq_ready(api_key: str | None = None, model: str | None = None) -> tuple[bool, str]:
+    """Check whether GROQ_API_KEY looks valid and works against Groq's /models endpoint."""
+    key = (api_key if api_key is not None else os.getenv("GROQ_API_KEY", "")).strip()
+    if not key:
+        return False, "GROQ_API_KEY is empty in .env."
+    if not key.startswith("gsk_") or len(key) < 20:
+        return (
+            False,
+            f"GROQ_API_KEY in .env looks incomplete ('{key[:6]}...'). Paste your full 'gsk_...' key and save .env.",
+        )
+
+    target_model = model or _resolve_groq_model()
+    req = urllib.request.Request(
+        "https://api.groq.com/openai/v1/models",
+        headers={"Authorization": f"Bearer {key}", "User-Agent": "pipecat-booking-agent"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=3.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return False, f"Groq API rejected GROQ_API_KEY (HTTP {exc.code}). Check your key in .env."
+    except Exception as exc:
+        return False, f"Could not reach Groq API ({exc})."
+
+    available = {m.get("id", "") for m in data.get("data", [])}
+    active_llm = str(_setting("LLM_PROVIDER", "llm", "provider", "ollama")).strip().lower()
+    if active_llm == "groq" and available and target_model not in available:
+        return (
+            False,
+            f"Groq model '{target_model}' is not available on your account. Try model: openai/gpt-oss-20b.",
+        )
+    return True, f"Groq ready ({target_model})"
+
+
+def check_sarvam_ready(api_key: str | None = None) -> tuple[bool, str]:
+    """Check whether SARVAM_API_KEY is configured when Sarvam STT/TTS is selected."""
+    key = (api_key if api_key is not None else os.getenv("SARVAM_API_KEY", "")).strip()
+    if not key:
+        return False, "SARVAM_API_KEY is empty in .env. Paste your Sarvam key from dashboard.sarvam.ai."
+    return True, f"Sarvam key configured ({_setting('SARVAM_STT_MODEL', 'stt', 'sarvam_model', 'saaras:v4')})"
+
+
+def _resolve_ollama_model() -> str:
+    explicit = os.getenv("OLLAMA_MODEL", "").strip()
+    if explicit:
+        return explicit
+    cfg_val = load_config().get("llm", {}).get("ollama_model")
+    if cfg_val and not os.getenv("LLM_MODEL", "").strip():
+        return str(cfg_val).strip()
+    return str(_setting("LLM_MODEL", "llm", "model", "qwen2.5:7b")).strip() or "qwen2.5:7b"
+
+
+def _resolve_groq_model() -> str:
+    raw = (
+        os.getenv("GROQ_MODEL", "").strip()
+        or os.getenv("LLM_MODEL", "").strip()
+        or str(load_config().get("llm", {}).get("model") or "").strip()
+    )
+    if not raw:
+        return "openai/gpt-oss-20b"
+    lowered = raw.lower()
+    if lowered == "qwen3.8:27b":
+        return "qwen/qwen3.8-27b"
+    # Ignore Ollama-style tagged defaults (e.g. qwen2.5:7b) when switching to Groq.
+    if ":" in lowered:
+        return "openai/gpt-oss-20b"
+    return lowered if lowered.startswith(("openai/", "qwen/")) else raw
+
+
+def _resolve_groq_reasoning_effort(model: str) -> str | None:
+    lowered = model.lower()
+    if "gpt-oss" in lowered or "qwen3.8" in lowered:
+        return str(_setting("GROQ_REASONING_EFFORT", "llm", "groq_reasoning_effort", "low")).strip()
+    if "qwen3" in lowered:
+        return "none"
+    return None
+
+
+def _resolve_gemini_model() -> str | None:
+    explicit = str(_setting("GEMINI_MODEL", "llm", "gemini_model", "")).strip()
+    if explicit:
+        return explicit
+    llm_model = str(_setting("LLM_MODEL", "llm", "model", "")).strip()
+    return llm_model if llm_model.startswith("gemini") else None
+
+
+def load_system_prompt(
+    prompt_path: Path | None = None,
+    today: date | None = None,
+) -> str:
+    """Load booking system prompt and attach today's date for relative requests."""
+    resolved_path = prompt_path or Path(str(_setting("PROMPT_FILE", "app", "prompt_file", PROMPT_PATH)))
+    business_name = str(_setting("BUSINESS_NAME", "app", "business_name", "Sahana Clinic")).strip() or "Sahana Clinic"
+    template = resolved_path.read_text(encoding="utf-8")
+    current_day = today or date.today()
+    return (
+        template.format(business_name=business_name).rstrip()
+        + f"\nToday's date is {current_day.isoformat()} ({current_day.strftime('%A')}).\n"
+    )
+
+
+async def _handle_check_slots(params: FunctionCallParams) -> None:
+    result = check_slots(
+        date=str(params.arguments.get("date", "")),
+        slots_file=str(_setting("SLOTS_FILE", "app", "slots_file", "data/slots.json")),
+        bookings_file=str(_setting("BOOKINGS_FILE", "app", "bookings_file", "data/bookings.csv")),
+    )
+    await params.result_callback(result)
+
+
+async def _handle_book_appointment(params: FunctionCallParams) -> None:
+    result = book_appointment(
+        name=str(params.arguments.get("name", "")),
+        date=str(params.arguments.get("date", "")),
+        time=str(params.arguments.get("time", "")),
+        slots_file=str(_setting("SLOTS_FILE", "app", "slots_file", "data/slots.json")),
+        bookings_file=str(_setting("BOOKINGS_FILE", "app", "bookings_file", "data/bookings.csv")),
+    )
+    await params.result_callback(result)
+
+
+def build_booking_tools() -> ToolsSchema:
+    """Build Pipecat tool schemas matching the booking guide."""
+    return ToolsSchema(
+        standard_tools=[
+            FunctionSchema(
+                name="check_slots",
+                description="List open appointment times for a date",
+                properties={
+                    "date": {"type": "string", "description": "YYYY-MM-DD"},
+                },
+                required=["date"],
+                handler=_handle_check_slots,
+            ),
+            FunctionSchema(
+                name="book_appointment",
+                description="Save a confirmed appointment",
+                properties={
+                    "name": {"type": "string"},
+                    "date": {"type": "string"},
+                    "time": {"type": "string", "description": "HH:MM, 24-hour"},
+                },
+                required=["name", "date", "time"],
+                handler=_handle_book_appointment,
+            ),
+        ]
+    )
+
+
+class FreeTierFailoverStrategy(ServiceSwitcherStrategyFailover):
+    """Switch from a failing cloud LLM (including 429 rate-limits) to a reachable backup."""
+
+    def __init__(self, services: list[FrameProcessor]):
+        super().__init__(services)
+        self._failed: set[FrameProcessor] = set()
+        self._disabled: set[FrameProcessor] = set()
+
+    def disable_service(self, service: FrameProcessor) -> None:
+        self._disabled.add(service)
+
+    def reset_failed(self) -> None:
+        self._failed.clear()
+
+    async def handle_error(self, error: ErrorFrame) -> FrameProcessor | None:
+        if error.category == ErrorCategory.APPLICATION:
+            return None
+        if "tool call validation failed" in error.error.lower():
+            return None
+
+        failed = error.processor or self._active_service
+        self._failed.add(failed)
+
+        for candidate in self._services:
+            if (
+                candidate is not failed
+                and candidate not in self._failed
+                and candidate not in self._disabled
+                and candidate.is_usable
+            ):
+                logger.warning(f"Switching LLM from {failed.name} to {candidate.name}: {error.error}")
+                return await self._set_active_if_available(candidate)
+
+        return None
+
+
+@dataclass
+class CallRecorder:
+    """Stores one call's transcript, per-stage latency, and usage metrics."""
+
+    session_id: str
+    transport: str
+    providers: dict[str, str]
+    started_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    transcript: list[dict[str, Any]] = field(default_factory=list)
+    turn_latencies_secs: list[float] = field(default_factory=list)
+    turn_breakdowns: list[dict[str, Any]] = field(default_factory=list)
+    stage_latencies: list[dict[str, Any]] = field(default_factory=list)
+    usage: list[dict[str, Any]] = field(default_factory=list)
+    llm_switches: list[dict[str, str]] = field(default_factory=list)
+    errors: list[dict[str, Any]] = field(default_factory=list)
+
+    def record_user_turn(self, message: UserTurnStoppedMessage) -> None:
+        if message.content:
+            self.transcript.append(
+                {"role": "user", "content": message.content, "timestamp": message.timestamp}
+            )
+
+    def record_assistant_turn(self, message: AssistantTurnStoppedMessage) -> None:
+        if message.content:
+            self.transcript.append(
+                {
+                    "role": "assistant",
+                    "content": message.content,
+                    "interrupted": message.interrupted,
+                    "timestamp": message.timestamp,
+                }
+            )
+
+    def record_turn_latency(self, seconds: float) -> None:
+        self.turn_latencies_secs.append(round(seconds, 4))
+
+    def record_turn_breakdown(self, breakdown: LatencyBreakdown) -> None:
+        self.turn_breakdowns.append(breakdown.model_dump(mode="json"))
+
+    def record_service_latency(self, record: ServiceLatencyRecord) -> None:
+        self.stage_latencies.append(record.model_dump(mode="json"))
+
+    def record_service_usage(self, record: ServiceUsageRecord) -> None:
+        self.usage.append(record.model_dump(mode="json"))
+
+    def record_llm_switch(self, active_service: str) -> None:
+        self.llm_switches.append(
+            {
+                "active_service": active_service,
+                "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            }
+        )
+
+    def record_error(self, event: ErrorEvent) -> None:
+        self.errors.append(event.model_dump(mode="json"))
+
+    def save(self, logs_dir: str | Path | None = None) -> Path:
+        target_dir = Path(logs_dir or str(_setting("LOGS_DIR", "app", "logs_dir", "logs")))
+        target_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        out_path = target_dir / f"call_{stamp}_{self.session_id}.json"
+        median_delay = (
+            round(statistics.median(self.turn_latencies_secs), 4)
+            if self.turn_latencies_secs
+            else None
+        )
+        payload = {
+            "session_id": self.session_id,
+            "transport": self.transport,
+            "providers": self.providers,
+            "started_at": self.started_at,
+            "ended_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "median_turn_latency_secs": median_delay,
+            "turn_latencies_secs": self.turn_latencies_secs,
+            "turn_breakdowns": self.turn_breakdowns,
+            "stage_latencies": self.stage_latencies,
+            "usage": self.usage,
+            "llm_switches": self.llm_switches,
+            "errors": self.errors,
+            "transcript": self.transcript,
+        }
+        out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        return out_path
+
+
+def build_stt():
+    provider = str(_setting("STT_PROVIDER", "stt", "provider", "local")).strip().lower()
+    language = _optional_language("STT_LANGUAGE", "stt", "language")
+
+    if provider == "local":
+        from pipecat.services.whisper.stt import WhisperSTTService
+
+        return WhisperSTTService(
+            compute_type=_resolve_whisper_compute_type(),
+            settings=WhisperSTTService.Settings(
+                model=str(_setting("WHISPER_MODEL", "stt", "whisper_model", "base")).strip() or "base",
+                language=language,
+            ),
+        )
+
+    if provider == "groq":
+        from pipecat.services.groq.stt import GroqSTTService
+
+        min_rms = float(_setting("GROQ_STT_MIN_RMS", "stt", "groq_min_rms", 120.0))
+
+        class SafeGroqSTTService(GroqSTTService):
+            """Skip near-silent WAV segments so Groq Whisper doesn't hallucinate 'Thank you.'."""
+
+            async def run_stt(self, audio: bytes):
+                pcm = audio[44:] if audio.startswith(b"RIFF") else audio
+                usable = len(pcm) - (len(pcm) % 2)
+                if usable > 0:
+                    samples = np.frombuffer(pcm[:usable], dtype=np.int16).astype(np.float32)
+                    rms = float(np.sqrt(np.mean(samples * samples)))
+                    if rms < min_rms:
+                        logger.debug(f"Skipping near-silent STT segment (rms={rms:.1f})")
+                        return
+                async for frame in super().run_stt(audio):
+                    yield frame
+
+        return SafeGroqSTTService(
+            api_key=_require_env("GROQ_API_KEY", provider),
+            settings=GroqSTTService.Settings(
+                model=str(_setting("GROQ_STT_MODEL", "stt", "groq_model", "whisper-large-v3")).strip() or "whisper-large-v3",
+                language=language or Language.EN,
+                temperature=float(_setting("GROQ_STT_TEMPERATURE", "stt", "groq_temperature", 0.0)),
+            ),
+        )
+
+    if provider == "sarvam":
+        from pipecat.services.sarvam.stt import SarvamSTTService
+
+        sarvam_model = str(_setting("SARVAM_STT_MODEL", "stt", "sarvam_model", "saaras:v4")).strip() or "saaras:v4"
+        cfg_terms = load_config().get("stt", {}).get("sarvam_keyterms")
+        business_name = str(_setting("BUSINESS_NAME", "app", "business_name", "Sahana Clinic")).strip() or "Sahana Clinic"
+        default_terms = [business_name, "appointment", "book", "cancel", "reschedule", "morning", "afternoon", "evening"]
+        keyterms = [str(t) for t in cfg_terms] if isinstance(cfg_terms, list) and cfg_terms else default_terms
+        return SarvamSTTService(
+            api_key=_require_env("SARVAM_API_KEY", provider),
+            keyterms=keyterms if sarvam_model == "saaras:v4" else None,
+            settings=SarvamSTTService.Settings(
+                model=sarvam_model,
+                language=language,
+            ),
+        )
+
+    raise ValueError(f"Unsupported STT_PROVIDER '{provider}'. Expected: local, groq, sarvam.")
+
+
+def build_llm(system_prompt: str):
+    provider = str(_setting("LLM_PROVIDER", "llm", "provider", "ollama")).strip().lower()
+    ollama_base_url = _ollama_base_url()
+    ollama_model = _resolve_ollama_model()
+
+    if provider == "ollama":
+        from pipecat.services.ollama.llm import OLLamaLLMService
+
+        return OLLamaLLMService(
+            base_url=ollama_base_url,
+            settings=OLLamaLLMService.Settings(
+                model=ollama_model,
+                system_instruction=system_prompt,
+            ),
+        )
+
+    if provider == "groq":
+        from pipecat.services.groq.llm import GroqLLMService
+        from pipecat.services.ollama.llm import OLLamaLLMService
+
+        api_key = _require_env("GROQ_API_KEY", provider)
+        llm_temp = float(_setting("LLM_TEMPERATURE", "llm", "temperature", 0.2))
+
+        def _make_groq(model_name: str) -> GroqLLMService:
+            effort = _resolve_groq_reasoning_effort(model_name)
+            settings = (
+                GroqLLMService.Settings(
+                    model=model_name,
+                    system_instruction=system_prompt,
+                    temperature=llm_temp,
+                    reasoning_effort=effort,
+                )
+                if effort is not None
+                else GroqLLMService.Settings(
+                    model=model_name,
+                    system_instruction=system_prompt,
+                    temperature=llm_temp,
+                )
+            )
+            return GroqLLMService(api_key=api_key, settings=settings)
+
+        primary_model = _resolve_groq_model()
+        cfg_fallbacks = load_config().get("llm", {}).get("groq_fallback_models") or [
+            "openai/gpt-oss-20b",
+            "openai/gpt-oss-120b",
+            "qwen/qwen3.8-27b",
+        ]
+        groq_pool = [primary_model] + [str(m) for m in cfg_fallbacks if str(m) != primary_model]
+        llms = [
+            *(_make_groq(m) for m in groq_pool),
+            OLLamaLLMService(
+                base_url=ollama_base_url,
+                settings=OLLamaLLMService.Settings(
+                    model=ollama_model,
+                    system_instruction=system_prompt,
+                ),
+            ),
+        ]
+        return LLMSwitcher(llms=llms, strategy_type=FreeTierFailoverStrategy)
+
+    if provider == "gemini":
+        from pipecat.services.google.llm import GoogleLLMService
+
+        api_key = os.getenv("GEMINI_API_KEY", "").strip() or _require_env("GOOGLE_API_KEY", provider)
+        gemini_model = _resolve_gemini_model()
+        settings = (
+            GoogleLLMService.Settings(model=gemini_model, system_instruction=system_prompt)
+            if gemini_model
+            else GoogleLLMService.Settings(system_instruction=system_prompt)
+        )
+        return GoogleLLMService(api_key=api_key, settings=settings)
+
+    raise ValueError(f"Unsupported LLM_PROVIDER '{provider}'. Expected: ollama, groq, gemini.")
+
+
+def build_tts():
+    provider = str(_setting("TTS_PROVIDER", "tts", "provider", "kokoro")).strip().lower()
+    language = _optional_language("TTS_LANGUAGE", "tts", "language", "en") or Language.EN
+
+    if provider == "kokoro":
+        from pipecat.services.kokoro.tts import KokoroTTSService
+
+        return KokoroTTSService(
+            settings=KokoroTTSService.Settings(
+                voice=str(_setting("KOKORO_VOICE", "tts", "kokoro_voice", "af_heart")).strip() or "af_heart",
+                language=language,
+            )
+        )
+
+    if provider == "sarvam":
+        from pipecat.services.sarvam.tts import SarvamTTSService
+
+        return SarvamTTSService(
+            api_key=_require_env("SARVAM_API_KEY", provider),
+            settings=SarvamTTSService.Settings(
+                model=str(_setting("SARVAM_TTS_MODEL", "tts", "sarvam_model", "bulbul:v3")).strip(),
+                voice=str(_setting("SARVAM_VOICE", "tts", "sarvam_voice", "shubh")).strip(),
+                language=language,
+            ),
+        )
+
+    raise ValueError(f"Unsupported TTS_PROVIDER '{provider}'. Expected: kokoro, sarvam.")
+
+
+def resolve_sample_rates(runner_args: RunnerArguments) -> tuple[int, int]:
+    override = str(_setting("PIPELINE_SAMPLE_RATE", "app", "sample_rate", "")).strip()
+    if override:
+        rate = int(override)
+        return rate, rate
+    if isinstance(runner_args, WebSocketRunnerArguments):
+        return 8000, 8000
+    return 16000, 24000
+
+
+async def bot(runner_args: RunnerArguments) -> None:
+    """Pipecat entry point shared by browser WebRTC (Stage 1) and phone calls (Stage 2)."""
+    transport_params = {
+        "webrtc": lambda: TransportParams(audio_in_enabled=True, audio_out_enabled=True),
+        "telnyx": lambda: FastAPIWebsocketParams(audio_in_enabled=True, audio_out_enabled=True),
+        "plivo": lambda: FastAPIWebsocketParams(audio_in_enabled=True, audio_out_enabled=True),
+        "twilio": lambda: FastAPIWebsocketParams(audio_in_enabled=True, audio_out_enabled=True),
+        "exotel": lambda: FastAPIWebsocketParams(audio_in_enabled=True, audio_out_enabled=True),
+    }
+
+    transport = await create_transport(runner_args, transport_params)
+    system_prompt = load_system_prompt()
+    stt = build_stt()
+    llm = build_llm(system_prompt)
+    tts = build_tts()
+
+    vad_cfg = load_config().get("vad", {})
+    context = LLMContext(tools=build_booking_tools())
+    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
+        context,
+        user_params=LLMUserAggregatorParams(
+            vad_analyzer=SileroVADAnalyzer(
+                params=VADParams(
+                    confidence=float(vad_cfg.get("confidence", 0.75)),
+                    start_secs=float(vad_cfg.get("start_secs", 0.2)),
+                    stop_secs=float(vad_cfg.get("stop_secs", 0.45)),
+                    min_volume=float(vad_cfg.get("min_volume", 0.65)),
+                )
+            ),
+            user_turn_strategies=UserTurnStrategies(
+                stop=[TurnAnalyzerUserTurnStopStrategy(turn_analyzer=LocalSmartTurnAnalyzerV3())]
+            ),
+        ),
+    )
+
+    session_id = getattr(runner_args, "session_id", None) or uuid.uuid4().hex[:8]
+    transport_name = getattr(runner_args, "transport_type", None) or type(transport).__name__
+    recorder = CallRecorder(
+        session_id=session_id,
+        transport=transport_name,
+        providers={
+            "stt": str(_setting("STT_PROVIDER", "stt", "provider", "local")).strip().lower(),
+            "llm": str(_setting("LLM_PROVIDER", "llm", "provider", "ollama")).strip().lower(),
+            "tts": str(_setting("TTS_PROVIDER", "tts", "provider", "kokoro")).strip().lower(),
+        },
+    )
+
+    latency_observer = UserBotLatencyObserver()
+    metrics_observer = ServiceMetricsObserver()
+    error_observer = ErrorObserver()
+    spoke_error_notice = False
+    rate_limit_retries = 0
+    tool_retries = 0
+
+    if isinstance(llm, LLMSwitcher):
+        ollama_ok, ollama_msg = check_ollama_ready()
+        if not ollama_ok:
+            logger.info(f"Local Ollama fallback disabled for this call ({ollama_msg})")
+            for candidate in llm.llms:
+                if type(candidate).__name__ == "OLLamaLLMService":
+                    llm.strategy.disable_service(candidate)
+
+    @latency_observer.event_handler("on_latency_measured")
+    async def on_latency_measured(_obs, seconds: float):
+        recorder.record_turn_latency(seconds)
+
+    @latency_observer.event_handler("on_latency_breakdown")
+    async def on_latency_breakdown(_obs, breakdown: LatencyBreakdown):
+        recorder.record_turn_breakdown(breakdown)
+
+    @metrics_observer.event_handler("on_service_latency")
+    async def on_service_latency(_obs, record: ServiceLatencyRecord):
+        recorder.record_service_latency(record)
+
+    @metrics_observer.event_handler("on_service_usage")
+    async def on_service_usage(_obs, record: ServiceUsageRecord):
+        recorder.record_service_usage(record)
+
+    @user_aggregator.event_handler("on_user_turn_stopped")
+    async def on_user_turn_stopped(_agg, _strategy, message: UserTurnStoppedMessage):
+        nonlocal tool_retries
+        tool_retries = 0
+        recorder.record_user_turn(message)
+
+    @assistant_aggregator.event_handler("on_assistant_turn_stopped")
+    async def on_assistant_turn_stopped(_agg, message: AssistantTurnStoppedMessage):
+        recorder.record_assistant_turn(message)
+
+    audio_in_rate, audio_out_rate = resolve_sample_rates(runner_args)
+    pipeline = Pipeline(
+        [
+            transport.input(),
+            stt,
+            user_aggregator,
+            llm,
+            tts,
+            transport.output(),
+            assistant_aggregator,
+        ]
+    )
+
+    worker = PipelineWorker(
+        pipeline,
+        params=PipelineParams(
+            audio_in_sample_rate=audio_in_rate,
+            audio_out_sample_rate=audio_out_rate,
+            enable_metrics=True,
+            enable_usage_metrics=True,
+        ),
+        observers=[latency_observer, metrics_observer, error_observer],
+    )
+
+    @error_observer.event_handler("on_error")
+    async def on_error(_obs, event: ErrorEvent):
+        nonlocal spoke_error_notice, rate_limit_retries, tool_retries
+        logger.error(f"Pipeline error ({event.processor}): {event.message}")
+        recorder.record_error(event)
+
+        if "tool call validation failed" in event.message.lower() and tool_retries < 2:
+            tool_retries += 1
+            logger.warning(f"Retrying malformed tool call (retry {tool_retries}/2)")
+            await worker.queue_frames([LLMRunFrame()])
+            return
+
+        if isinstance(llm, LLMSwitcher):
+            # If a reachable fallback LLM can still answer, let the switcher handle it silently.
+            has_remaining_backup = any(
+                s.name != event.processor
+                and s not in llm.strategy._failed
+                and s not in llm.strategy._disabled
+                and s.is_usable
+                for s in llm.llms
+            )
+            if has_remaining_backup and event.processor != llm.name:
+                return
+
+            if event.category == ErrorCategory.RATE_LIMIT and rate_limit_retries < 2:
+                rate_limit_retries += 1
+                logger.warning(f"All active LLMs rate-limited; cooling down 2s (retry {rate_limit_retries}/2)")
+
+                async def _cooldown_and_retry() -> None:
+                    await worker.queue_frames([TTSSpeakFrame("One moment, please.", append_to_context=False)])
+                    await asyncio.sleep(2.0)
+                    llm.strategy.reset_failed()
+                    await worker.queue_frames([LLMRunFrame()])
+
+                asyncio.create_task(_cooldown_and_retry())
+                return
+
+        if not spoke_error_notice and ("LLM" in event.processor or "STT" in event.processor):
+            spoke_error_notice = True
+            await worker.queue_frames(
+                [
+                    TTSSpeakFrame(
+                        "Language model error. Please check your API key or logs.",
+                        append_to_context=False,
+                    )
+                ]
+            )
+
+    if isinstance(llm, LLMSwitcher):
+
+        @llm.strategy.event_handler("on_service_switched")
+        async def on_service_switched(_strategy, new_service):
+            recorder.record_llm_switch(getattr(new_service, "name", str(new_service)))
+            await worker.queue_frames([LLMRunFrame()])
+
+    business_name = str(_setting("BUSINESS_NAME", "app", "business_name", "Sahana Clinic")).strip() or "Sahana Clinic"
+
+    @transport.event_handler("on_client_connected")
+    async def on_client_connected(_transport, _client):
+        logger.info(f"Client connected (session={session_id}, transport={transport_name})")
+        # Speak the opening greeting immediately via TTS so the caller hears audio even if LLM is cold-starting.
+        await worker.queue_frames(
+            [
+                TTSSpeakFrame(
+                    f"Hello, this is an AI assistant for {business_name}. How can I help you?"
+                )
+            ]
+        )
+
+    @transport.event_handler("on_client_disconnected")
+    async def on_client_disconnected(_transport, _client):
+        logger.info(f"Client disconnected (session={session_id})")
+        await worker.cancel()
+
+    runner = WorkerRunner(handle_sigint=getattr(runner_args, "handle_sigint", True))
+    await runner.add_workers(worker)
+    try:
+        await runner.run()
+    finally:
+        log_path = recorder.save()
+        logger.info(f"Saved call log to {log_path}")
+
+
+def _configure_webhook_guard(app) -> None:
+    """Require WEBHOOK_SECRET on POST / when exposing a public telephony tunnel."""
+    secret = os.getenv("WEBHOOK_SECRET", "").strip()
+    if not secret:
+        return
+
+    from fastapi import Request
+    from fastapi.responses import JSONResponse
+
+    @app.middleware("http")
+    async def verify_webhook_secret(request: Request, call_next):
+        if request.url.path == "/" and request.method == "POST":
+            token = request.query_params.get("token") or request.headers.get("x-webhook-token")
+            if token != secret:
+                return JSONResponse({"detail": "Invalid webhook token"}, status_code=403)
+        return await call_next(request)
+
+
+if __name__ == "__main__":
+    from pipecat.runner.run import app, main
+
+    stt_provider = str(_setting("STT_PROVIDER", "stt", "provider", "local")).strip().lower()
+    llm_provider = str(_setting("LLM_PROVIDER", "llm", "provider", "ollama")).strip().lower()
+    tts_provider = str(_setting("TTS_PROVIDER", "tts", "provider", "kokoro")).strip().lower()
+    if llm_provider == "ollama":
+        ok, msg = check_ollama_ready()
+        (logger.info if ok else logger.error)(msg)
+    if llm_provider == "groq" or stt_provider == "groq":
+        ok, msg = check_groq_ready()
+        (logger.info if ok else logger.error)(msg)
+    if stt_provider == "sarvam" or tts_provider == "sarvam":
+        ok, msg = check_sarvam_ready()
+        (logger.info if ok else logger.error)(msg)
+
+    _configure_webhook_guard(app)
+    main()
