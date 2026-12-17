@@ -6,3 +6,5 @@ __pycache__/
 logs/*
 !logs/.gitkeep
 data/bookings.csv
+data/bookings.db
+data/bookings.db-*

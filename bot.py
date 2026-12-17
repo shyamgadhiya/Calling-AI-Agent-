@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import os
 import statistics
+import threading
 import urllib.error
 import urllib.request
 import uuid
@@ -18,13 +20,20 @@ import numpy as np
 import yaml
 from dotenv import load_dotenv
 from loguru import logger
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.audio.turn.smart_turn.local_smart_turn_v3 import LocalSmartTurnAnalyzerV3
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.audio.vad.vad_analyzer import VADParams
-from pipecat.frames.frames import ErrorFrame, LLMRunFrame, TTSSpeakFrame
+from pipecat.frames.frames import (
+    EndWorkerFrame,
+    ErrorFrame,
+    FunctionCallResultProperties,
+    LLMRunFrame,
+    TTSSpeakFrame,
+)
 from pipecat.observers.error_observer import ErrorEvent, ErrorObserver
 from pipecat.observers.service_metrics_observer import (
     ServiceLatencyRecord,
@@ -44,7 +53,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMUserAggregatorParams,
     UserTurnStoppedMessage,
 )
-from pipecat.processors.frame_processor import FrameProcessor
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.runner.types import RunnerArguments, WebSocketRunnerArguments
 from pipecat.runner.utils import create_transport
 from pipecat.services.llm_service import FunctionCallParams
@@ -55,7 +64,16 @@ from pipecat.turns.user_stop import TurnAnalyzerUserTurnStopStrategy
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.utils.errors import ErrorCategory
 
-from tools.booking import book_appointment, check_slots
+from tools.booking import (
+    book_appointment,
+    cancel_appointment,
+    check_slots,
+    list_bookings,
+    list_callbacks,
+    lookup_appointment,
+    request_human_handoff,
+    reschedule_appointment,
+)
 
 load_dotenv(override=True)
 
@@ -222,65 +240,306 @@ def _resolve_gemini_model() -> str | None:
     return llm_model if llm_model.startswith("gemini") else None
 
 
+def _storage_paths(
+    slots_file: str | Path | None = None,
+    bookings_file: str | Path | None = None,
+) -> tuple[str, str]:
+    slots = str(slots_file or _setting("SLOTS_FILE", "app", "slots_file", "data/slots.json"))
+    bookings = str(bookings_file or _setting("BOOKINGS_FILE", "app", "bookings_file", "data/bookings.db"))
+    return slots, bookings
+
+
+def get_clinic_info(topic: str = "") -> dict[str, Any]:
+    """Return configured clinic hours, address, doctors, fees, or services."""
+    raw = load_config().get("clinic_info", {})
+    info = {str(k): str(v) for k, v in raw.items()} if isinstance(raw, dict) else {}
+    q = topic.strip().lower()
+    if not q or not info:
+        return {"clinic_info": info}
+    matched = {
+        k: v
+        for k, v in info.items()
+        if q in k.lower() or any(word in k.lower() for word in q.split())
+    }
+    return {"clinic_info": matched or info}
+
+
 def load_system_prompt(
     prompt_path: Path | None = None,
     today: date | None = None,
+    caller_phone: str = "",
 ) -> str:
-    """Load booking system prompt and attach today's date for relative requests."""
+    """Load booking system prompt, current date, and returning-caller context."""
     resolved_path = prompt_path or Path(str(_setting("PROMPT_FILE", "app", "prompt_file", PROMPT_PATH)))
     business_name = str(_setting("BUSINESS_NAME", "app", "business_name", "Sahana Clinic")).strip() or "Sahana Clinic"
     template = resolved_path.read_text(encoding="utf-8")
     current_day = today or date.today()
-    return (
-        template.format(business_name=business_name).rstrip()
-        + f"\nToday's date is {current_day.isoformat()} ({current_day.strftime('%A')}).\n"
+    lines = [
+        template.format(business_name=business_name).rstrip(),
+        f"Today's date is {current_day.isoformat()} ({current_day.strftime('%A')}).",
+    ]
+    clinic_info = get_clinic_info().get("clinic_info", {})
+    if clinic_info:
+        lines.append("Clinic info (answer briefly only when asked):")
+        for key, value in clinic_info.items():
+            lines.append(f"- {key.replace('_', ' ').capitalize()}: {value}")
+    clean_phone = caller_phone.strip()
+    if clean_phone:
+        lines.append(f"Caller phone number: {clean_phone}.")
+        _, bookings_path = _storage_paths()
+        active = lookup_appointment(phone=clean_phone, bookings_file=bookings_path).get("appointments", [])
+        if active:
+            summary = "; ".join(f"{a['date']} at {a['time']} ({a['name']})" for a in active[:3])
+            lines.append(f"Returning caller active bookings: {summary}.")
+    return "\n".join(lines) + "\n"
+
+
+def dispatch_notification(
+    event: str,
+    payload: dict[str, Any],
+    webhook_url: str | None = None,
+    *,
+    async_send: bool = True,
+) -> bool:
+    """POST booking/handoff events to an optional webhook URL without blocking the call."""
+    url = str(webhook_url or _setting("NOTIFICATION_WEBHOOK_URL", "notifications", "webhook_url", "") or "").strip()
+    if not url:
+        return False
+
+    body = json.dumps(
+        {"event": event, "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"), "data": payload}
+    ).encode("utf-8")
+
+    def _post() -> None:
+        req = urllib.request.Request(
+            url,
+            data=body,
+            method="POST",
+            headers={"Content-Type": "application/json", "User-Agent": "pipecat-calling-agent"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=4.0):
+                pass
+        except Exception as exc:
+            logger.warning(f"Notification webhook failed ({event}): {exc}")
+
+    if async_send:
+        threading.Thread(target=_post, daemon=True).start()
+    else:
+        _post()
+    return True
+
+
+def _resolve_lookup_phone(explicit_phone: str | None, caller_phone: str, *other_filters: str | None) -> str:
+    if explicit_phone and explicit_phone.strip():
+        return explicit_phone.strip()
+    # Use caller ID automatically only when no explicit name/date filter was given.
+    return caller_phone.strip() if not any(f and f.strip() for f in other_filters) else ""
+
+
+class _ToolArgsModel(BaseModel):
+    """Base Pydantic tool schema that strips whitespace and keeps JSON schemas compact."""
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def _clean_text(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped if stripped else None
+        return value
+
+
+class CheckSlotsArgs(_ToolArgsModel):
+    date: str = Field(..., description="YYYY-MM-DD")
+
+
+class BookAppointmentArgs(_ToolArgsModel):
+    name: str = Field(..., description="Caller full name")
+    date: str = Field(..., description="YYYY-MM-DD")
+    time: str = Field(..., description="HH:MM, 24-hour")
+    phone: str | None = Field(default=None, description="Optional caller phone")
+    notes: str | None = Field(default=None, description="Optional short note")
+
+
+class LookupAppointmentArgs(_ToolArgsModel):
+    name: str | None = Field(default=None, description="Caller name")
+    phone: str | None = Field(default=None, description="Caller phone")
+    date: str | None = Field(default=None, description="YYYY-MM-DD")
+
+
+class CancelAppointmentArgs(_ToolArgsModel):
+    name: str | None = Field(default=None, description="Caller name")
+    phone: str | None = Field(default=None, description="Caller phone")
+    date: str | None = Field(default=None, description="YYYY-MM-DD")
+    time: str | None = Field(default=None, description="HH:MM, 24-hour")
+
+
+class RescheduleAppointmentArgs(_ToolArgsModel):
+    new_date: str = Field(..., description="YYYY-MM-DD")
+    new_time: str = Field(..., description="HH:MM, 24-hour")
+    name: str | None = Field(default=None, description="Caller name")
+    phone: str | None = Field(default=None, description="Caller phone")
+    old_date: str | None = Field(default=None, description="YYYY-MM-DD")
+    old_time: str | None = Field(default=None, description="HH:MM, 24-hour")
+
+
+class RequestHandoffArgs(_ToolArgsModel):
+    reason: str = Field(..., description="Short reason for staff callback")
+    name: str | None = Field(default=None, description="Caller name")
+    phone: str | None = Field(default=None, description="Caller phone")
+
+
+class EndCallArgs(_ToolArgsModel):
+    reason: str | None = Field(default=None, description="Reason call ended")
+    farewell: str | None = Field(default=None, description="Short spoken goodbye sentence")
+
+
+def _compact_tool_schema(model_cls: type[BaseModel]) -> tuple[dict[str, Any], list[str]]:
+    raw = model_cls.model_json_schema()
+    props: dict[str, Any] = {}
+    for key, spec in raw.get("properties", {}).items():
+        clean: dict[str, Any] = {}
+        if "type" in spec:
+            clean["type"] = spec["type"]
+        elif "anyOf" in spec:
+            types = [branch["type"] for branch in spec["anyOf"] if "type" in branch]
+            clean["type"] = types if len(types) > 1 else (types[0] if types else "string")
+        if spec.get("description"):
+            clean["description"] = spec["description"]
+        props[key] = clean
+    return props, list(raw.get("required", []))
+
+
+def _pydantic_tool(
+    name: str,
+    description: str,
+    args_model: type[BaseModel],
+    handler,
+) -> FunctionSchema:
+    props, required = _compact_tool_schema(args_model)
+
+    async def _wrapped(params: FunctionCallParams) -> None:
+        try:
+            args = args_model.model_validate(params.arguments)
+        except ValidationError as exc:
+            missing = [str(e["loc"][0]) for e in exc.errors() if e.get("loc")]
+            msg = f"Invalid or missing parameters for {name}: {', '.join(missing) or str(exc)}"
+            await params.result_callback({"error": msg})
+            return
+        await handler(params, args)
+
+    return FunctionSchema(
+        name=name,
+        description=description,
+        properties=props,
+        required=required,
+        handler=_wrapped,
     )
 
 
-async def _handle_check_slots(params: FunctionCallParams) -> None:
-    result = check_slots(
-        date=str(params.arguments.get("date", "")),
-        slots_file=str(_setting("SLOTS_FILE", "app", "slots_file", "data/slots.json")),
-        bookings_file=str(_setting("BOOKINGS_FILE", "app", "bookings_file", "data/bookings.csv")),
-    )
-    await params.result_callback(result)
+def build_booking_tools(
+    caller_phone: str = "",
+    slots_file: str | Path | None = None,
+    bookings_file: str | Path | None = None,
+) -> ToolsSchema:
+    """Build Pipecat tool schemas backed by Pydantic argument validation."""
+    business_name = str(_setting("BUSINESS_NAME", "app", "business_name", "Sahana Clinic")).strip() or "Sahana Clinic"
 
+    def _paths() -> tuple[str, str]:
+        cfg_slots, cfg_bookings = _storage_paths()
+        return (
+            str(slots_file) if slots_file is not None else cfg_slots,
+            str(bookings_file) if bookings_file is not None else cfg_bookings,
+        )
 
-async def _handle_book_appointment(params: FunctionCallParams) -> None:
-    result = book_appointment(
-        name=str(params.arguments.get("name", "")),
-        date=str(params.arguments.get("date", "")),
-        time=str(params.arguments.get("time", "")),
-        slots_file=str(_setting("SLOTS_FILE", "app", "slots_file", "data/slots.json")),
-        bookings_file=str(_setting("BOOKINGS_FILE", "app", "bookings_file", "data/bookings.csv")),
-    )
-    await params.result_callback(result)
+    async def _on_check_slots(params: FunctionCallParams, args: CheckSlotsArgs) -> None:
+        s_path, b_path = _paths()
+        await params.result_callback(check_slots(date=args.date, slots_file=s_path, bookings_file=b_path))
 
+    async def _on_book(params: FunctionCallParams, args: BookAppointmentArgs) -> None:
+        s_path, b_path = _paths()
+        res = book_appointment(
+            name=args.name,
+            date=args.date,
+            time=args.time,
+            phone=args.phone or caller_phone.strip(),
+            notes=args.notes or "",
+            slots_file=s_path,
+            bookings_file=b_path,
+        )
+        if res.get("booked"):
+            dispatch_notification("appointment.booked", res)
+        await params.result_callback(res)
 
-def build_booking_tools() -> ToolsSchema:
-    """Build Pipecat tool schemas matching the booking guide."""
+    async def _on_lookup(params: FunctionCallParams, args: LookupAppointmentArgs) -> None:
+        _, b_path = _paths()
+        phone = _resolve_lookup_phone(args.phone, caller_phone, args.name, args.date)
+        res = lookup_appointment(name=args.name or "", phone=phone, date=args.date or "", bookings_file=b_path)
+        await params.result_callback(res)
+
+    async def _on_cancel(params: FunctionCallParams, args: CancelAppointmentArgs) -> None:
+        _, b_path = _paths()
+        phone = _resolve_lookup_phone(args.phone, caller_phone, args.name, args.date)
+        res = cancel_appointment(
+            name=args.name or "",
+            phone=phone,
+            date=args.date or "",
+            time=args.time or "",
+            bookings_file=b_path,
+        )
+        if res.get("cancelled"):
+            dispatch_notification("appointment.cancelled", res)
+        await params.result_callback(res)
+
+    async def _on_reschedule(params: FunctionCallParams, args: RescheduleAppointmentArgs) -> None:
+        s_path, b_path = _paths()
+        phone = _resolve_lookup_phone(args.phone, caller_phone, args.name, args.old_date)
+        res = reschedule_appointment(
+            new_date=args.new_date,
+            new_time=args.new_time,
+            name=args.name or "",
+            phone=phone,
+            old_date=args.old_date or "",
+            old_time=args.old_time or "",
+            slots_file=s_path,
+            bookings_file=b_path,
+        )
+        if res.get("rescheduled"):
+            dispatch_notification("appointment.rescheduled", res)
+        await params.result_callback(res)
+
+    async def _on_handoff(params: FunctionCallParams, args: RequestHandoffArgs) -> None:
+        _, b_path = _paths()
+        res = request_human_handoff(
+            reason=args.reason,
+            name=args.name or "",
+            phone=args.phone or caller_phone.strip(),
+            bookings_file=b_path,
+        )
+        if res.get("logged"):
+            dispatch_notification("handoff.requested", res)
+        await params.result_callback(res)
+
+    async def _on_end_call(params: FunctionCallParams, args: EndCallArgs) -> None:
+        reason = args.reason or "completed"
+        farewell = args.farewell or f"Thank you for calling {business_name}. Goodbye."
+        await params.result_callback(
+            {"ending": True, "reason": reason},
+            properties=FunctionCallResultProperties(run_llm=False),
+        )
+        if farewell:
+            await params.llm.push_frame(TTSSpeakFrame(farewell), FrameDirection.DOWNSTREAM)
+        await params.llm.push_frame(EndWorkerFrame(reason=reason), FrameDirection.DOWNSTREAM)
+
     return ToolsSchema(
         standard_tools=[
-            FunctionSchema(
-                name="check_slots",
-                description="List open appointment times for a date",
-                properties={
-                    "date": {"type": "string", "description": "YYYY-MM-DD"},
-                },
-                required=["date"],
-                handler=_handle_check_slots,
-            ),
-            FunctionSchema(
-                name="book_appointment",
-                description="Save a confirmed appointment",
-                properties={
-                    "name": {"type": "string"},
-                    "date": {"type": "string"},
-                    "time": {"type": "string", "description": "HH:MM, 24-hour"},
-                },
-                required=["name", "date", "time"],
-                handler=_handle_book_appointment,
-            ),
+            _pydantic_tool("check_slots", "List open appointment times for a date", CheckSlotsArgs, _on_check_slots),
+            _pydantic_tool("book_appointment", "Save a confirmed appointment", BookAppointmentArgs, _on_book),
+            _pydantic_tool("lookup_appointment", "Find active appointments by name, phone, or date", LookupAppointmentArgs, _on_lookup),
+            _pydantic_tool("cancel_appointment", "Cancel an existing appointment", CancelAppointmentArgs, _on_cancel),
+            _pydantic_tool("reschedule_appointment", "Move an existing appointment to a new date and time", RescheduleAppointmentArgs, _on_reschedule),
+            _pydantic_tool("request_human_handoff", "Log a staff callback request when asked for a person", RequestHandoffArgs, _on_handoff),
+            _pydantic_tool("end_call", "Say goodbye and hang up when the call is finished", EndCallArgs, _on_end_call),
         ]
     )
 
@@ -387,6 +646,17 @@ class CallRecorder:
             if self.turn_latencies_secs
             else None
         )
+        latency_threshold = float(_setting("LATENCY_ALERT_SECS", "app", "latency_alert_secs", 1.2))
+        alerts: list[str] = []
+        if median_delay is not None and median_delay > latency_threshold:
+            alerts.append(f"High median turn latency: {median_delay:.2f}s > {latency_threshold:.2f}s")
+        if self.llm_switches:
+            alerts.append(f"LLM fallback triggered {len(self.llm_switches)} time(s)")
+        if self.errors:
+            alerts.append(f"Call recorded {len(self.errors)} pipeline error(s)")
+        if alerts:
+            logger.warning(f"Call alerts (session={self.session_id}): {'; '.join(alerts)}")
+
         payload = {
             "session_id": self.session_id,
             "transport": self.transport,
@@ -394,6 +664,7 @@ class CallRecorder:
             "started_at": self.started_at,
             "ended_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "median_turn_latency_secs": median_delay,
+            "alerts": alerts,
             "turn_latencies_secs": self.turn_latencies_secs,
             "turn_breakdowns": self.turn_breakdowns,
             "stage_latencies": self.stage_latencies,
@@ -457,7 +728,9 @@ def build_stt():
         cfg_terms = load_config().get("stt", {}).get("sarvam_keyterms")
         business_name = str(_setting("BUSINESS_NAME", "app", "business_name", "Sahana Clinic")).strip() or "Sahana Clinic"
         default_terms = [business_name, "appointment", "book", "cancel", "reschedule", "morning", "afternoon", "evening"]
-        keyterms = [str(t) for t in cfg_terms] if isinstance(cfg_terms, list) and cfg_terms else default_terms
+        keyterms = [str(t) for t in cfg_terms] if isinstance(cfg_terms, list) and cfg_terms else list(default_terms)
+        if business_name not in keyterms:
+            keyterms = [business_name, *keyterms]
         return SarvamSTTService(
             api_key=_require_env("SARVAM_API_KEY", provider),
             keyterms=keyterms if sarvam_model == "saaras:v4" else None,
@@ -568,6 +841,7 @@ def build_tts():
                 model=str(_setting("SARVAM_TTS_MODEL", "tts", "sarvam_model", "bulbul:v3")).strip(),
                 voice=str(_setting("SARVAM_VOICE", "tts", "sarvam_voice", "shubh")).strip(),
                 language=language,
+                min_buffer_size=max(30, int(_setting("SARVAM_TTS_MIN_BUFFER", "tts", "sarvam_min_buffer_size", 30))),
             ),
         )
 
@@ -595,13 +869,14 @@ async def bot(runner_args: RunnerArguments) -> None:
     }
 
     transport = await create_transport(runner_args, transport_params)
-    system_prompt = load_system_prompt()
+    caller_phone = str(getattr(getattr(runner_args, "call_data", None), "from_number", "") or "").strip()
+    system_prompt = load_system_prompt(caller_phone=caller_phone)
     stt = build_stt()
     llm = build_llm(system_prompt)
     tts = build_tts()
 
     vad_cfg = load_config().get("vad", {})
-    context = LLMContext(tools=build_booking_tools())
+    context = LLMContext(tools=build_booking_tools(caller_phone=caller_phone))
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
         context,
         user_params=LLMUserAggregatorParams(
@@ -779,8 +1054,108 @@ async def bot(runner_args: RunnerArguments) -> None:
         logger.info(f"Saved call log to {log_path}")
 
 
+def _load_call_summaries(logs_dir: str | Path | None = None, limit: int = 30) -> list[dict[str, Any]]:
+    target_dir = Path(logs_dir or str(_setting("LOGS_DIR", "app", "logs_dir", "logs")))
+    if not target_dir.exists():
+        return []
+    files = sorted(target_dir.glob("call_*.json"), key=lambda p: p.name, reverse=True)[:limit]
+    calls: list[dict[str, Any]] = []
+    for path in files:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        calls.append(
+            {
+                "file": path.name,
+                "session_id": data.get("session_id", ""),
+                "transport": data.get("transport", ""),
+                "providers": data.get("providers", {}),
+                "started_at": data.get("started_at", ""),
+                "median_turn_latency_secs": data.get("median_turn_latency_secs"),
+                "alerts": data.get("alerts", []),
+                "error_count": len(data.get("errors", [])),
+                "llm_switches": len(data.get("llm_switches", [])),
+                "transcript": data.get("transcript", []),
+            }
+        )
+    return calls
+
+
+def _render_admin_html(bookings: list[dict[str, Any]], callbacks: list[dict[str, Any]], calls: list[dict[str, Any]]) -> str:
+    esc = html.escape
+    business = esc(str(_setting("BUSINESS_NAME", "app", "business_name", "Sahana Clinic")))
+    booking_rows = "".join(
+        f"<tr><td>{b['id']}</td><td>{esc(b['name'])}</td><td>{esc(b['phone'] or '-')}</td>"
+        f"<td>{esc(b['date'])}</td><td>{esc(b['time'])}</td><td><span class='badge {esc(b['status'])}'>{esc(b['status'])}</span></td></tr>"
+        for b in bookings
+    ) or "<tr><td colspan='6'>No bookings yet.</td></tr>"
+    callback_rows = "".join(
+        f"<tr><td>{c['id']}</td><td>{esc(c['name'] or '-')}</td><td>{esc(c['phone'] or '-')}</td>"
+        f"<td>{esc(c['reason'])}</td><td>{esc(c['created_at'])}</td></tr>"
+        for c in callbacks
+    ) or "<tr><td colspan='5'>No staff callback requests.</td></tr>"
+    call_rows = "".join(
+        "<tr>"
+        f"<td>{esc(str(c['started_at']))}</td>"
+        f"<td>{esc(str(c['transport']))}</td>"
+        f"<td>{esc('/'.join(str(v) for v in (c['providers'] or {}).values()))}</td>"
+        f"<td>{esc(str(c['median_turn_latency_secs']) + 's' if c['median_turn_latency_secs'] is not None else '-')}</td>"
+        f"<td>{esc('; '.join(c['alerts']) or 'OK')}</td>"
+        f"<td>{len(c['transcript'])} turns</td>"
+        "</tr>"
+        for c in calls
+    ) or "<tr><td colspan='6'>No recorded calls yet.</td></tr>"
+
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>{business} Admin</title>
+<style>
+body{{font-family:system-ui,sans-serif;max-width:1050px;margin:2rem auto;padding:0 1rem;background:#0f172a;color:#e2e8f0}}
+h1,h2{{margin:1.5rem 0 .6rem}} table{{width:100%;border-collapse:collapse;background:#1e293b;border-radius:8px;overflow:hidden}}
+th,td{{padding:.6rem .75rem;border-bottom:1px solid #334155;text-align:left;font-size:.92rem}} th{{background:#0b1220;color:#94a3b8}}
+.badge{{padding:.15rem .45rem;border-radius:4px;font-size:.8rem;font-weight:600}}
+.booked{{background:#14532d;color:#86efac}} .cancelled{{background:#7f1d1d;color:#fca5a5}}
+.stats{{display:flex;gap:1rem;flex-wrap:wrap}} .card{{background:#1e293b;padding:.8rem 1.2rem;border-radius:8px;min-width:160px}}
+</style></head><body>
+<h1>{business} — Reception Dashboard</h1>
+<div class="stats">
+  <div class="card"><strong>Active Bookings:</strong> {sum(1 for b in bookings if b['status'] == 'booked')}</div>
+  <div class="card"><strong>Callback Requests:</strong> {len(callbacks)}</div>
+  <div class="card"><strong>Recent Calls:</strong> {len(calls)}</div>
+</div>
+<h2>Appointments</h2><table><thead><tr><th>ID</th><th>Name</th><th>Phone</th><th>Date</th><th>Time</th><th>Status</th></tr></thead><tbody>{booking_rows}</tbody></table>
+<h2>Staff Callback Requests</h2><table><thead><tr><th>ID</th><th>Name</th><th>Phone</th><th>Reason</th><th>Created</th></tr></thead><tbody>{callback_rows}</tbody></table>
+<h2>Recent Calls &amp; Latency Alerts</h2><table><thead><tr><th>Started</th><th>Transport</th><th>Providers</th><th>Median Delay</th><th>Alerts</th><th>Transcript</th></tr></thead><tbody>{call_rows}</tbody></table>
+</body></html>"""
+
+
+def _configure_admin_routes(app) -> None:
+    """Expose local clinic dashboard and read-only bookings/calls JSON endpoints."""
+    from fastapi.responses import HTMLResponse
+
+    @app.get("/api/bookings")
+    async def api_bookings():
+        _, b_path = _storage_paths()
+        return {"bookings": list_bookings(bookings_file=b_path), "callbacks": list_callbacks(bookings_file=b_path)}
+
+    @app.get("/api/calls")
+    async def api_calls():
+        return {"calls": _load_call_summaries()}
+
+    @app.get("/admin", response_class=HTMLResponse)
+    async def admin_dashboard():
+        _, b_path = _storage_paths()
+        return HTMLResponse(
+            _render_admin_html(
+                list_bookings(bookings_file=b_path),
+                list_callbacks(bookings_file=b_path),
+                _load_call_summaries(),
+            )
+        )
+
+
 def _configure_webhook_guard(app) -> None:
-    """Require WEBHOOK_SECRET on POST / when exposing a public telephony tunnel."""
+    """Require WEBHOOK_SECRET on POST / and admin routes when exposing a public tunnel."""
     secret = os.getenv("WEBHOOK_SECRET", "").strip()
     if not secret:
         return
@@ -790,7 +1165,9 @@ def _configure_webhook_guard(app) -> None:
 
     @app.middleware("http")
     async def verify_webhook_secret(request: Request, call_next):
-        if request.url.path == "/" and request.method == "POST":
+        protected_webhook = request.url.path == "/" and request.method == "POST"
+        protected_admin = request.url.path in {"/admin", "/api/bookings", "/api/calls"}
+        if protected_webhook or protected_admin:
             token = request.query_params.get("token") or request.headers.get("x-webhook-token")
             if token != secret:
                 return JSONResponse({"detail": "Invalid webhook token"}, status_code=403)
@@ -813,5 +1190,6 @@ if __name__ == "__main__":
         ok, msg = check_sarvam_ready()
         (logger.info if ok else logger.error)(msg)
 
+    _configure_admin_routes(app)
     _configure_webhook_guard(app)
     main()

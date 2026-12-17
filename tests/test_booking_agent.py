@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import csv
 import json
 from datetime import date
 from pathlib import Path
@@ -27,7 +26,7 @@ from pipecat.frames.frames import (
     TranscriptionFrame,
 )
 from pipecat.metrics.metrics import TTFBMetricsData
-from pipecat.observers.error_observer import ErrorObserver
+from pipecat.observers.error_observer import ErrorEvent, ErrorObserver
 from pipecat.observers.service_metrics_observer import ServiceMetricsObserver
 from pipecat.observers.user_bot_latency_observer import UserBotLatencyObserver
 from pipecat.pipeline.llm_switcher import LLMSwitcher
@@ -49,16 +48,29 @@ from pipecat.utils.errors import ErrorCategory
 from pipecat.utils.time import time_now_iso8601
 
 import bot
-from tools.booking import book_appointment, check_slots
+from tools.booking import (
+    book_appointment,
+    cancel_appointment,
+    check_slots,
+    list_bookings,
+    list_callbacks,
+    lookup_appointment,
+    request_human_handoff,
+    reschedule_appointment,
+)
 
 
 @pytest.fixture
 def booking_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     slots_path = tmp_path / "slots.json"
-    bookings_path = tmp_path / "bookings.csv"
+    bookings_path = tmp_path / "bookings.db"
     slots_path.write_text(
         json.dumps(
             {
+                "weekly": {
+                    "wednesday": ["10:00", "14:00"],
+                    "sunday": [],
+                },
                 "2026-12-15": ["09:30", "11:00", "14:30"],
                 "2026-12-16": [],
             }
@@ -82,21 +94,82 @@ def test_check_slots_and_book_appointment(booking_files):
     closed = book_appointment("Asha Patel", "2026-12-16", "09:30")
     assert closed["booked"] is False
 
-    # Normalizes 9:30 -> 09:30 and writes to CSV.
-    ok = book_appointment("Asha Patel", "2026-12-15", "9:30")
-    assert ok == {"booked": True, "name": "Asha Patel", "date": "2026-12-15", "time": "09:30"}
+    # Normalizes 9:30 -> 09:30 and writes to SQLite.
+    ok = book_appointment("Asha Patel", "2026-12-15", "9:30", phone="+919876543210")
+    assert ok["booked"] is True
+    assert ok["name"] == "Asha Patel"
+    assert ok["date"] == "2026-12-15"
+    assert ok["time"] == "09:30"
+    assert ok["phone"] == "+919876543210"
 
     # Booked slot disappears from check_slots and blocks double-booking.
     assert check_slots("2026-12-15")["available_slots"] == ["11:00", "14:30"]
     dup = book_appointment("Ravi Shah", "2026-12-15", "09:30")
     assert dup["booked"] is False
 
-    with bookings_path.open("r", encoding="utf-8", newline="") as f:
-        rows = list(csv.DictReader(f))
+    rows = list_bookings(bookings_file=bookings_path)
     assert len(rows) == 1
     assert rows[0]["name"] == "Asha Patel"
+    assert rows[0]["phone"] == "+919876543210"
     assert rows[0]["date"] == "2026-12-15"
     assert rows[0]["time"] == "09:30"
+    assert rows[0]["status"] == "booked"
+
+
+def test_rolling_slots_lookup_reschedule_cancel_and_handoff(booking_files):
+    _, bookings_path = booking_files
+
+    # Future Wednesday uses weekly fallback; explicit 2026-12-16 override stays closed.
+    assert check_slots("2027-01-06")["available_slots"] == ["10:00", "14:00"]
+    assert check_slots("2027-01-10")["available_slots"] == []
+    assert check_slots("2026-12-16")["available_slots"] == []
+
+    b = book_appointment("Shyam", "2027-01-06", "10:00", phone="9876543210")
+    assert b["booked"] is True
+
+    # Phone suffix match works across formats (+91 vs 10-digit).
+    found = lookup_appointment(phone="+91 9876543210")
+    assert found["found"] is True
+    assert len(found["appointments"]) == 1
+
+    # Reschedule frees the old slot and reserves the new slot.
+    moved = reschedule_appointment(
+        name="Shyam",
+        old_date="2027-01-06",
+        old_time="10:00",
+        new_date="2026-12-15",
+        new_time="11:00",
+    )
+    assert moved["rescheduled"] is True
+    assert "10:00" in check_slots("2027-01-06")["available_slots"]
+    assert "11:00" not in check_slots("2026-12-15")["available_slots"]
+
+    # Cancel frees 11:00 back up.
+    cancelled = cancel_appointment(name="shyam", date="2026-12-15", time="11:00")
+    assert cancelled["cancelled"] is True
+    assert "11:00" in check_slots("2026-12-15")["available_slots"]
+
+    # Staff callback request persists to callbacks table.
+    handoff = request_human_handoff("Billing question", name="Shyam", phone="9876543210")
+    assert handoff["logged"] is True
+    callbacks = list_callbacks(bookings_file=bookings_path)
+    assert len(callbacks) == 1
+    assert callbacks[0]["reason"] == "Billing question"
+
+
+def test_legacy_csv_migrates_once_to_sqlite(tmp_path: Path):
+    slots_path = tmp_path / "slots.json"
+    slots_path.write_text(json.dumps({"2026-12-15": ["09:30", "11:00"]}), encoding="utf-8")
+    csv_path = tmp_path / "bookings.csv"
+    csv_path.write_text(
+        "name,date,time,created_at\nSean,2026-12-15,09:30,2026-12-15T05:49:23+00:00\n",
+        encoding="utf-8",
+    )
+    db_path = tmp_path / "bookings.db"
+    res = check_slots("2026-12-15", slots_file=slots_path, bookings_file=db_path)
+    assert res["available_slots"] == ["11:00"]
+    rows = list_bookings(bookings_file=db_path)
+    assert len(rows) == 1 and rows[0]["name"] == "Sean"
 
 
 def test_prompt_and_sample_rate_resolution(monkeypatch: pytest.MonkeyPatch):
@@ -352,8 +425,7 @@ def test_scripted_pipeline_call_and_logs(booking_files, tmp_path: Path):
     assert any(m["role"] == "assistant" and "Is that correct?" in m["content"] for m in log_data["transcript"])
     assert len(log_data["stage_latencies"]) >= 1
 
-    with bookings_path.open("r", encoding="utf-8", newline="") as f:
-        rows = list(csv.DictReader(f))
+    rows = list_bookings(bookings_file=bookings_path)
     assert len(rows) == 1
     assert rows[0]["name"] == "Neha Verma"
     assert rows[0]["date"] == "2026-12-15"
@@ -583,3 +655,212 @@ llm:
     # Env vars still override config.yaml when set.
     monkeypatch.setenv("BUSINESS_NAME", "Env Override Clinic")
     assert "Env Override Clinic" in bot.load_system_prompt(today=date(2026, 12, 15))
+
+
+class _EndCallLLM(LLMService):
+    async def process_frame(self, frame, direction):
+        await super().process_frame(frame, direction)
+        if not isinstance(frame, LLMContextFrame):
+            await self.push_frame(frame, direction)
+            return
+        await self.push_frame(LLMFullResponseStartFrame())
+        await self.run_function_calls(
+            [
+                FunctionCallFromLLM(
+                    context=frame.context,
+                    tool_call_id="call_end_1",
+                    function_name="end_call",
+                    arguments={"reason": "done", "farewell": "Goodbye from clinic."},
+                )
+            ]
+        )
+        await self.push_frame(LLMFullResponseEndFrame())
+
+
+def test_tools_returning_caller_faq_sarvam_tts_and_end_call(
+    booking_files, monkeypatch: pytest.MonkeyPatch
+):
+    _, bookings_path = booking_files
+    book_appointment("Shyam", "2026-12-15", "09:30", phone="+919876543210")
+
+    prompt = bot.load_system_prompt(today=date(2026, 12, 15), caller_phone="9876543210")
+    assert "Caller phone number: 9876543210." in prompt
+    assert "Returning caller active bookings: 2026-12-15 at 09:30 (Shyam)." in prompt
+    assert "Clinic info (answer briefly only when asked):" in prompt
+    assert "Hours:" in prompt
+
+    tools = bot.build_booking_tools(caller_phone="+919876543210")
+    tool_map = {t.name: t for t in tools.standard_tools}
+    assert set(tool_map) == {
+        "check_slots",
+        "book_appointment",
+        "lookup_appointment",
+        "cancel_appointment",
+        "reschedule_appointment",
+        "request_human_handoff",
+        "end_call",
+    }
+    assert tool_map["book_appointment"].required == ["name", "date", "time"]
+    assert tool_map["lookup_appointment"].properties["phone"]["type"] == ["string", "null"]
+    assert tool_map["lookup_appointment"].properties["date"]["type"] == ["string", "null"]
+
+    # Pydantic handler handles explicit JSON null optional fields and missing required params cleanly.
+    from pipecat.services.llm_service import FunctionCallParams
+
+    results: list[dict] = []
+
+    async def _collect_result(res, **_kwargs):
+        results.append(res)
+
+    async def _exercise_pydantic_handlers():
+        await tool_map["lookup_appointment"].handler(
+            FunctionCallParams(
+                function_name="lookup_appointment",
+                tool_call_id="t1",
+                arguments={"name": "Shyam", "phone": None, "date": None},
+                llm=None,
+                pipeline_worker=None,
+                context=None,
+                result_callback=_collect_result,
+            )
+        )
+        await tool_map["book_appointment"].handler(
+            FunctionCallParams(
+                function_name="book_appointment",
+                tool_call_id="t2",
+                arguments={"name": "Shyam", "date": "2026-12-15"},
+                llm=None,
+                pipeline_worker=None,
+                context=None,
+                result_callback=_collect_result,
+            )
+        )
+
+    asyncio.run(_exercise_pydantic_handlers())
+    assert results[0]["found"] is True
+    assert "Invalid or missing parameters for book_appointment: time" in results[1]["error"]
+
+    # Verify Sarvam multilingual TTS builds cleanly with configured min_buffer_size.
+    monkeypatch.setenv("TTS_PROVIDER", "sarvam")
+    monkeypatch.setenv("TTS_LANGUAGE", "gu")
+    monkeypatch.setenv("SARVAM_API_KEY", "sarvam_test_key_123")
+    tts_sarvam = bot.build_tts()
+    assert type(tts_sarvam).__name__ == "SarvamTTSService"
+    assert tts_sarvam._settings.min_buffer_size == 30
+    monkeypatch.setenv("SARVAM_TTS_MIN_BUFFER", "10")
+    assert bot.build_tts()._settings.min_buffer_size == 30
+
+    # Verify end_call speaks farewell and stops PipelineWorker cleanly via EndWorkerFrame.
+    async def _run_end_call():
+        llm = _EndCallLLM()
+        tts = _StubTTS()
+        context = LLMContext(tools=tools)
+        user_agg, assistant_agg = LLMContextAggregatorPair(context)
+        worker = PipelineWorker(Pipeline([user_agg, llm, tts, assistant_agg]), enable_rtvi=False)
+        runner = WorkerRunner(handle_sigint=False)
+        await runner.add_workers(worker)
+
+        async def _trigger():
+            await worker.queue_frames(
+                [LLMMessagesAppendFrame(messages=[{"role": "user", "content": "Bye"}], run_llm=True)]
+            )
+
+        await asyncio.wait_for(asyncio.gather(runner.run(), _trigger()), timeout=5.0)
+        return tts.spoken
+
+    spoken = asyncio.run(_run_end_call())
+    assert spoken == ["Goodbye from clinic."]
+
+
+def test_alerts_webhook_notification_and_admin_dashboard(
+    booking_files, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+
+    _, bookings_path = booking_files
+    logs_dir = tmp_path / "logs"
+    monkeypatch.setenv("LOGS_DIR", str(logs_dir))
+    monkeypatch.setenv("LATENCY_ALERT_SECS", "1.0")
+
+    book_appointment("<script>alert(1)</script>", "2026-12-15", "09:30", phone="9999999999")
+    request_human_handoff("Need billing desk", name="Riya", phone="8888888888")
+
+    # Verify CallRecorder emits alerts on slow turn, fallback switch, and errors.
+    recorder = bot.CallRecorder(
+        session_id="alert-test",
+        transport="webrtc",
+        providers={"stt": "sarvam", "llm": "groq", "tts": "kokoro"},
+    )
+    recorder.record_turn_latency(1.75)
+    recorder.record_llm_switch("GroqLLMService#1")
+    recorder.record_error(
+        ErrorEvent(
+            message="429 rate limit",
+            category=ErrorCategory.RATE_LIMIT,
+            processor="GroqLLMService#0",
+            processor_usable=False,
+            timestamp=1.0,
+        )
+    )
+    log_path = recorder.save(logs_dir=logs_dir)
+    saved = json.loads(log_path.read_text(encoding="utf-8"))
+    assert len(saved["alerts"]) == 3
+
+    # Verify dispatch_notification delivers JSON payload cleanly to a local server.
+    received: list[dict] = []
+
+    class _HookHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            received.append(json.loads(self.rfile.read(length).decode("utf-8")))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *_args):
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), _HookHandler)
+    thread = threading.Thread(target=server.handle_request, daemon=True)
+    thread.start()
+    try:
+        sent = bot.dispatch_notification(
+            "appointment.booked",
+            {"name": "Riya"},
+            webhook_url=f"http://127.0.0.1:{server.server_port}/hook",
+            async_send=False,
+        )
+        assert sent is True
+    finally:
+        thread.join(timeout=2)
+        server.server_close()
+
+    assert len(received) == 1
+    assert received[0]["event"] == "appointment.booked"
+    assert received[0]["data"] == {"name": "Riya"}
+
+    # Verify admin HTML/JSON endpoints and WEBHOOK_SECRET guard.
+    monkeypatch.setenv("WEBHOOK_SECRET", "clinic-secret")
+    app = FastAPI()
+    bot._configure_admin_routes(app)
+    bot._configure_webhook_guard(app)
+    client = TestClient(app)
+
+    assert client.get("/admin").status_code == 403
+    assert client.get("/api/bookings").status_code == 403
+    assert client.get("/api/calls").status_code == 403
+
+    admin_res = client.get("/admin?token=clinic-secret")
+    assert admin_res.status_code == 200
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in admin_res.text
+    assert "<script>alert(1)</script>" not in admin_res.text
+    assert "Need billing desk" in admin_res.text
+
+    bookings_res = client.get("/api/bookings", headers={"x-webhook-token": "clinic-secret"})
+    assert bookings_res.status_code == 200
+    assert len(bookings_res.json()["bookings"]) == 1
+    assert len(bookings_res.json()["callbacks"]) == 1
+
+    calls_res = client.get("/api/calls?token=clinic-secret")
+    assert calls_res.status_code == 200
+    assert calls_res.json()["calls"][0]["session_id"] == "alert-test"

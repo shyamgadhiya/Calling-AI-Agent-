@@ -2,19 +2,33 @@
 # API keys and secrets live in .env (and env vars override these values).
 
 app:
-  business_name: Sahana Clinic
+  business_name: Saral Dental Clinic
   prompt_file: prompts/booking.md
   slots_file: data/slots.json
-  bookings_file: data/bookings.csv
+  bookings_file: data/bookings.db
   logs_dir: logs
+  latency_alert_secs: 1.2
   sample_rate: null          # null = auto (16000/24000 WebRTC, 8000 phone), or set 8000
+
+clinic_info:
+  hours: "Monday to Friday 09:30 to 18:00, Saturday 10:00 to 13:30, Sunday closed"
+  address: "123, Doctor’s Complex, Near Railway Station, Ellisbridge, Ahmedabad"
+  doctors: "Dr. Rahul Shah and Dr. Preeti Shah"
+  consultation_fee: "Rs. 500 for new cases and Rs. 200 for follow-ups"
+  services: "General consultations,Dental Implants,Orthodontic treatment, teeth cleaning, root canals, and cosmetic dentistry."
+  phone: +91-9001463830
+
+notifications:
+  webhook_url: null          # Optional HTTPS webhook URL (n8n/Zapier/SMS/Calendar) for bookings & handoffs
 
 stt:
   provider: sarvam           # local | groq | sarvam
-  language: en               # en | hi | auto
+  language: en               # en | hi | auto (pair 'auto' with tts.provider: sarvam for Hindi/Gujarati)
   sarvam_model: saaras:v4
   sarvam_keyterms:
-    - Sahana Clinic
+    - Saral Dental Clinic
+    - Dr. Rahul Shah
+    - Dr. Preeti Shah
     - appointment
     - book
     - cancel
@@ -32,7 +46,7 @@ llm:
   provider: groq             # ollama | groq | gemini
   model: openai/gpt-oss-20b
   temperature: 0.2
-  groq_reasoning_effort: low
+  groq_reasoning_effort: low # low | medium | high (try 'none' if using qwen/qwen3.8-27b)
   groq_fallback_models:
     - openai/gpt-oss-20b
     - openai/gpt-oss-120b
@@ -42,11 +56,12 @@ llm:
   gemini_model: null
 
 tts:
-  provider: kokoro           # kokoro | sarvam
-  language: en               # en | hi
+  provider: sarvam           # kokoro | sarvam
+  language: en               # en | hi | gu
   kokoro_voice: af_heart
   sarvam_model: bulbul:v3
   sarvam_voice: shubh
+  sarvam_min_buffer_size: 30
 
 vad:
   confidence: 0.75
