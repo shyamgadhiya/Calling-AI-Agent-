@@ -22,8 +22,11 @@ notifications:
   webhook_url: null          # Optional HTTPS webhook URL (n8n/Zapier/SMS/Calendar) for bookings & handoffs
 
 stt:
-  provider: sarvam           # local | groq | sarvam
-  language: en               # en | hi | auto (pair 'auto' with tts.provider: sarvam for Hindi/Gujarati)
+  provider: tinyasr          # tinyasr | local | groq | sarvam
+  language: en               # en | hi | gu | auto (pair 'auto' with tts.provider: sarvam for Hindi/Gujarati)
+  tinyasr_model_dir: models/tinyasr
+  tinyasr_beam_size: 4       # 4 improves short words/names; lower to 1-2 if multi-sentence speech clips
+  tinyasr_threads: null      # null = auto (up to 4 CPU threads)
   sarvam_model: saaras:v4
   sarvam_keyterms:
     - Saral Dental Clinic

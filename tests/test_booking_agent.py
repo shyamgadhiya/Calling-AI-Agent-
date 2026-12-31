@@ -864,3 +864,51 @@ def test_alerts_webhook_notification_and_admin_dashboard(
     calls_res = client.get("/api/calls?token=clinic-secret")
     assert calls_res.status_code == 200
     assert calls_res.json()["calls"][0]["session_id"] == "alert-test"
+
+
+def test_tinyasr_local_stt_health_and_transcription(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import numpy as np
+    from kokoro_onnx import Kokoro
+
+    # Empty custom cache reports missing files without downloading.
+    missing_ok, missing_msg = bot.check_tinyasr_ready(model_dir=tmp_path / "empty_models", language="en")
+    assert missing_ok is False
+    assert "TinyASR cache missing" in missing_msg
+
+    # Repo-downloaded models/tinyasr cache is ready offline.
+    monkeypatch.delenv("STT_PROVIDER", raising=False)
+    monkeypatch.delenv("STT_LANGUAGE", raising=False)
+    monkeypatch.delenv("TINYASR_MODEL_DIR", raising=False)
+    ok, msg = bot.check_tinyasr_ready()
+    assert ok is True
+    assert "TinyASR ready (en" in msg
+
+    stt = bot.build_stt()
+    assert type(stt).__name__ == "TinyASRSTTService"
+    assert stt.wants_wav_segments is False
+    assert stt.segment_sample_rate == 16000
+    assert "appointment" in stt._keywords
+
+    # Run real offline speech-to-text on Kokoro-synthesized 16 kHz PCM audio.
+    cache_dir = Path.home() / ".cache" / "pipecat" / "kokoro-onnx"
+    kokoro = Kokoro(str(cache_dir / "kokoro-v1.0.onnx"), str(cache_dir / "voices-v1.0.bin"))
+
+    def _to_pcm_bytes(phrase: str) -> bytes:
+        samples, sr = kokoro.create(phrase, voice="af_heart", speed=1.0, lang="en-us")
+        idx = np.linspace(0, len(samples) - 1, int(len(samples) * 16000 / sr))
+        return (np.interp(idx, np.arange(len(samples)), samples) * 32767).astype(np.int16).tobytes()
+
+    async def _run():
+        sentence = [f async for f in stt.run_stt(_to_pcm_bytes("Book an appointment with Dr. Rahul Shah.")) if f is not None]
+        short = [f async for f in stt.run_stt(_to_pcm_bytes("Yes please.")) if f is not None]
+        return sentence, short
+
+    frames, short_frames = asyncio.run(_run())
+    assert len(frames) == 1
+    assert isinstance(frames[0], TranscriptionFrame)
+    assert "appointment" in frames[0].text.lower()
+    assert "rahul" in frames[0].text.lower()
+    assert len(short_frames) == 1
+    assert "yes" in short_frames[0].text.lower()

@@ -2,3 +2,4 @@ pipecat-ai[runner,webrtc,silero,whisper,kokoro,groq,sarvam,google]
 python-dotenv
 loguru
 pytest
+tinyasr-kit

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncGenerator
 import html
 import json
 import os
@@ -30,9 +31,11 @@ from pipecat.audio.vad.vad_analyzer import VADParams
 from pipecat.frames.frames import (
     EndWorkerFrame,
     ErrorFrame,
+    Frame,
     FunctionCallResultProperties,
     LLMRunFrame,
     TTSSpeakFrame,
+    TranscriptionFrame,
 )
 from pipecat.observers.error_observer import ErrorEvent, ErrorObserver
 from pipecat.observers.service_metrics_observer import (
@@ -57,7 +60,11 @@ from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.runner.types import RunnerArguments, WebSocketRunnerArguments
 from pipecat.runner.utils import create_transport
 from pipecat.services.llm_service import FunctionCallParams
-from pipecat.transcriptions.language import Language
+from pipecat.services.settings import STTSettings
+from pipecat.services.stt_service import SegmentedSTTService
+from pipecat.transcriptions.language import Language, resolve_language
+from pipecat.utils.time import time_now_iso8601
+from pipecat.utils.tracing.service_decorators import traced_stt
 from pipecat.transports.base_transport import TransportParams
 from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
 from pipecat.turns.user_stop import TurnAnalyzerUserTurnStopStrategy
@@ -194,6 +201,143 @@ def check_sarvam_ready(api_key: str | None = None) -> tuple[bool, str]:
     if not key:
         return False, "SARVAM_API_KEY is empty in .env. Paste your Sarvam key from dashboard.sarvam.ai."
     return True, f"Sarvam key configured ({_setting('SARVAM_STT_MODEL', 'stt', 'sarvam_model', 'saaras:v4')})"
+
+
+def _tinyasr_model_dir(model_dir: str | Path | None = None) -> Path:
+    raw = str(model_dir or _setting("TINYASR_MODEL_DIR", "stt", "tinyasr_model_dir", "models/tinyasr")).strip()
+    return Path(raw or "models/tinyasr")
+
+
+def _tinyasr_language_code(language: Language | str | None) -> str | None:
+    if language is None:
+        return None
+    if isinstance(language, Language):
+        return resolve_language(language, {Language.EN: "en", Language.HI: "hi", Language.GU: "gu"}, use_base_code=True)
+    raw = str(language).strip().lower()
+    if not raw or raw == "auto":
+        return None
+    return raw.split("-")[0]
+
+
+def check_tinyasr_ready(model_dir: str | Path | None = None, language: str | None = None) -> tuple[bool, str]:
+    """Check whether tinyasr-kit is installed and whether its local model is cached."""
+    try:
+        from tinyasr_kit.downloads import default_model_dir
+        from tinyasr_kit.models import LANGUAGE_ID_FILE, MODEL_FILES, VAD_FILE, _MANIFEST
+    except Exception as exc:
+        return False, f"tinyasr-kit is not installed ({exc}). Run: pip install tinyasr-kit"
+
+    target_dir = _tinyasr_model_dir(model_dir) if (model_dir or load_config().get("stt", {}).get("tinyasr_model_dir") or os.getenv("TINYASR_MODEL_DIR")) else default_model_dir()
+    lang_code = _tinyasr_language_code(language if language is not None else _optional_language("STT_LANGUAGE", "stt", "language"))
+    rev_dir = target_dir / _MANIFEST["revision"][:12]
+    needed = [VAD_FILE, MODEL_FILES[lang_code]] if (lang_code and lang_code in MODEL_FILES) else [VAD_FILE, LANGUAGE_ID_FILE]
+    missing = [name for name in needed if not (rev_dir / name).exists()]
+    if missing:
+        return False, f"TinyASR cache missing {', '.join(missing)} in {rev_dir}; first call will download it."
+    return True, f"TinyASR ready ({lang_code or 'auto'}, cached in {rev_dir})"
+
+
+class TinyASRSTTService(SegmentedSTTService):
+    """Local offline TinyASR speech-to-text service backed by tinyasr-kit (Rust/CTypes)."""
+
+    Settings = STTSettings
+    _settings: Settings
+
+    def __init__(
+        self,
+        *,
+        model_dir: str | Path | None = None,
+        threads: int | None = None,
+        beam_size: int = 4,
+        keywords: list[str] | None = None,
+        language: Language | None = Language.EN,
+        settings: Settings | None = None,
+        **kwargs,
+    ):
+        default_settings = self.Settings(model="tinyasr", language=language)
+        if settings is not None:
+            default_settings.apply_update(settings)
+        super().__init__(trailing_silence_secs=0.75, settings=default_settings, **kwargs)
+
+        from tinyasr_kit import Transcriber
+        from tinyasr_kit.models import MODEL_FILES
+
+        self._model_dir = _tinyasr_model_dir(model_dir)
+        self._beam_size = max(1, int(beam_size))
+        self._keywords = tuple(str(k).strip() for k in (keywords or []) if str(k).strip())
+
+        lang_code = self._settings.language if isinstance(self._settings.language, str) else None
+        self._transcriber = Transcriber(
+            languages=[lang_code] if lang_code else None,
+            threads=threads,
+            paragraphs=False,
+            model_dir=self._model_dir,
+        )
+        # Pre-warm model handle on startup so the first user turn has zero load delay.
+        if lang_code and lang_code in MODEL_FILES:
+            self._transcriber._recognizer(MODEL_FILES[lang_code])
+        else:
+            self._transcriber._load_identifier()
+
+    @property
+    def wants_wav_segments(self) -> bool:
+        return False
+
+    @property
+    def segment_sample_rate(self) -> int:
+        return 16000
+
+    def can_generate_metrics(self) -> bool:
+        return True
+
+    def language_to_service_language(self, language: Language) -> str | None:
+        return _tinyasr_language_code(language)
+
+    @traced_stt
+    async def _handle_transcription(
+        self, transcript: str, is_final: bool, language: Language | None = None
+    ):
+        pass
+
+    async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
+        usable = len(audio) - (len(audio) % 2)
+        if usable <= 0:
+            return
+
+        await self.start_processing_metrics()
+        # Pad 0.5s leading + 0.25s trailing silence so TinyASR's internal VAD catches short 1-word replies.
+        samples = np.frombuffer(audio[:usable], dtype=np.int16)
+        padded = np.pad(samples, (8000, 4000))
+        configured_lang = self._settings.language if isinstance(self._settings.language, str) else None
+
+        def _transcribe():
+            return self._transcriber.transcribe(
+                padded,
+                language=configured_lang,
+                beam_size=self._beam_size,
+                keywords=self._keywords,
+            )
+
+        try:
+            result = await asyncio.to_thread(_transcribe)
+            text = (result.text or "").strip()
+            raw_lang = configured_lang or getattr(result, "language", None)
+            out_lang: Language | None = None
+            if raw_lang:
+                try:
+                    out_lang = Language(raw_lang)
+                except ValueError:
+                    out_lang = None
+        except Exception as exc:
+            await self.stop_processing_metrics()
+            yield ErrorFrame(error=f"TinyASR STT failed: {exc}", exception=exc)
+            return
+
+        await self.stop_processing_metrics()
+        if text:
+            await self._handle_transcription(text, True, out_lang)
+            logger.debug(f"Transcription: [{text}]")
+            yield TranscriptionFrame(text, self._user_id, time_now_iso8601(), out_lang)
 
 
 def _resolve_ollama_model() -> str:
@@ -677,9 +821,31 @@ class CallRecorder:
         return out_path
 
 
+def _stt_keywords() -> list[str]:
+    cfg_terms = load_config().get("stt", {}).get("sarvam_keyterms")
+    business_name = str(_setting("BUSINESS_NAME", "app", "business_name", "Sahana Clinic")).strip() or "Sahana Clinic"
+    default_terms = [business_name, "appointment", "book", "cancel", "reschedule", "morning", "afternoon", "evening"]
+    terms = [str(t) for t in cfg_terms] if isinstance(cfg_terms, list) and cfg_terms else list(default_terms)
+    if business_name not in terms:
+        terms = [business_name, *terms]
+    return terms
+
+
 def build_stt():
     provider = str(_setting("STT_PROVIDER", "stt", "provider", "local")).strip().lower()
     language = _optional_language("STT_LANGUAGE", "stt", "language")
+
+    if provider == "tinyasr":
+        raw_threads = _setting("TINYASR_THREADS", "stt", "tinyasr_threads", None)
+        threads = int(raw_threads) if raw_threads not in (None, "") else None
+        beam_size = int(_setting("TINYASR_BEAM_SIZE", "stt", "tinyasr_beam_size", 4))
+        return TinyASRSTTService(
+            model_dir=_tinyasr_model_dir(),
+            threads=threads,
+            beam_size=beam_size,
+            keywords=_stt_keywords(),
+            settings=TinyASRSTTService.Settings(model="tinyasr", language=language),
+        )
 
     if provider == "local":
         from pipecat.services.whisper.stt import WhisperSTTService
@@ -725,22 +891,16 @@ def build_stt():
         from pipecat.services.sarvam.stt import SarvamSTTService
 
         sarvam_model = str(_setting("SARVAM_STT_MODEL", "stt", "sarvam_model", "saaras:v4")).strip() or "saaras:v4"
-        cfg_terms = load_config().get("stt", {}).get("sarvam_keyterms")
-        business_name = str(_setting("BUSINESS_NAME", "app", "business_name", "Sahana Clinic")).strip() or "Sahana Clinic"
-        default_terms = [business_name, "appointment", "book", "cancel", "reschedule", "morning", "afternoon", "evening"]
-        keyterms = [str(t) for t in cfg_terms] if isinstance(cfg_terms, list) and cfg_terms else list(default_terms)
-        if business_name not in keyterms:
-            keyterms = [business_name, *keyterms]
         return SarvamSTTService(
             api_key=_require_env("SARVAM_API_KEY", provider),
-            keyterms=keyterms if sarvam_model == "saaras:v4" else None,
+            keyterms=_stt_keywords() if sarvam_model == "saaras:v4" else None,
             settings=SarvamSTTService.Settings(
                 model=sarvam_model,
                 language=language,
             ),
         )
 
-    raise ValueError(f"Unsupported STT_PROVIDER '{provider}'. Expected: local, groq, sarvam.")
+    raise ValueError(f"Unsupported STT_PROVIDER '{provider}'. Expected: tinyasr, local, groq, sarvam.")
 
 
 def build_llm(system_prompt: str):
@@ -1189,6 +1349,9 @@ if __name__ == "__main__":
     if stt_provider == "sarvam" or tts_provider == "sarvam":
         ok, msg = check_sarvam_ready()
         (logger.info if ok else logger.error)(msg)
+    if stt_provider == "tinyasr":
+        ok, msg = check_tinyasr_ready()
+        (logger.info if ok else logger.warning)(msg)
 
     _configure_admin_routes(app)
     _configure_webhook_guard(app)
